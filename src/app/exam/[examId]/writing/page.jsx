@@ -171,18 +171,20 @@ function WritingExamPageContent() {
         return () => clearInterval(t);
     }, [isAdminPreview, isLoading, params.examId]);
 
-    // ── Save on every text change (debounced) ─────────────────────────────
+    // ── Persist every text change IMMEDIATELY (no debounce) ───────────────
+    // A 2s debounce here used to lose the last words typed before a reload / tab crash /
+    // the OS killing a weak machine under load — on remount the stale draft restored and
+    // that text was gone. An effect fires on the same commit as the keystroke and
+    // localStorage.setItem is synchronous, so the draft never trails by more than the
+    // current keystroke.
     useEffect(() => {
         if (isAdminPreview) return;
         if (!answers.task1 && !answers.task2) return;
-        const t = setTimeout(() => {
-            try {
-                localStorage.setItem(autoSaveKey, JSON.stringify({
-                    answers, timeLeft, savedAt: Date.now()
-                }));
-            } catch (e) { /* ignore */ }
-        }, 2000);
-        return () => clearTimeout(t);
+        try {
+            localStorage.setItem(autoSaveKey, JSON.stringify({
+                answers, timeLeft, savedAt: Date.now()
+            }));
+        } catch (e) { /* ignore */ }
     }, [answers]);
     // ── Emergency auto-submit on tab/browser close (5+ words written) ────
     const submittedRef = useRef(false);
@@ -382,28 +384,42 @@ function WritingExamPageContent() {
         const storedSession = localStorage.getItem("examSession");
         const sessionData = storedSession ? JSON.parse(storedSession) : null;
         const examId = sessionData?.examId;
+        const currentSetNumber = sessionData?.currentSetNumber;
 
-        try {
-            const currentSetNumber = sessionData?.currentSetNumber;
-            const response = await studentsAPI.saveModuleScore(examId, "writing", {
-                band: bandScore, task1Words, task2Words,
-                answers: { task1: cur.task1, task2: cur.task2 },
-                setNumber: currentSetNumber
-            });
-            if (response.success && sessionData) {
-                sessionData.completedModules = response.data?.completedModules || [...(sessionData.completedModules || []), currentSetNumber ? `writing:${currentSetNumber}` : "writing"];
-                sessionData.scores = response.data?.scores || { ...(sessionData.scores || {}), writing: { overallBand: bandScore, task1Band: bandScore, task2Band: bandScore } };
-                localStorage.setItem("examSession", JSON.stringify(sessionData));
+        // Retry a few times — a single timeout "when many students submit at once" must not
+        // drop the essays.
+        let response = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+                response = await studentsAPI.saveModuleScore(examId, "writing", {
+                    band: bandScore, task1Words, task2Words,
+                    answers: { task1: cur.task1, task2: cur.task2 },
+                    setNumber: currentSetNumber
+                });
+                if (response?.success) break;
+            } catch (error) {
+                response = null;
             }
-        } catch (error) {
-            if (sessionData) {
-                const currentSetNumber = sessionData?.currentSetNumber;
-                sessionData.completedModules = [...(sessionData.completedModules || []), currentSetNumber ? `writing:${currentSetNumber}` : "writing"];
-                sessionData.scores = { ...(sessionData.scores || {}), writing: { overallBand: bandScore, task1Band: bandScore, task2Band: bandScore } };
-                localStorage.setItem("examSession", JSON.stringify(sessionData));
-            }
+            if (attempt < 3) await new Promise(r => setTimeout(r, 1500 * attempt));
         }
-        // Clear auto-save after successful submit
+
+        if (!response?.success) {
+            // The server never confirmed — keep the draft, don't mark complete, let them
+            // retry. The essays stay safe in localStorage + the server draft mirror.
+            submittedRef.current = false;
+            setIsSubmitting(false);
+            setPhase("writing");
+            setShowSubmitPartModal(false);
+            alert("Could not save your writing due to a network problem. Your work is safe — please check your connection and press Submit again.");
+            return;
+        }
+
+        if (sessionData) {
+            sessionData.completedModules = response.data?.completedModules || [...(sessionData.completedModules || []), currentSetNumber ? `writing:${currentSetNumber}` : "writing"];
+            sessionData.scores = response.data?.scores || { ...(sessionData.scores || {}), writing: { overallBand: bandScore, task1Band: bandScore, task2Band: bandScore } };
+            localStorage.setItem("examSession", JSON.stringify(sessionData));
+        }
+        // Clear the local draft only now that the server has confirmed it holds the essays.
         try { localStorage.removeItem(autoSaveKey); } catch (e) { /* ignore */ }
         router.push(`/exam/${params.examId}`);
     };

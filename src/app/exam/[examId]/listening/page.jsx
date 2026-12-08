@@ -85,6 +85,23 @@ const InstructionWithPortals = React.memo(function InstructionWithPortals({ cont
         };
     }, [processedHtml]); // Only re-run when HTML changes (not on answer changes)
 
+    // Keep every embedded box in sync with the answers state. This is what repaints a
+    // candidate's answers after a crash-recovery restore (setAnswers on mount) or when
+    // they navigate back to a page — the boxes are uncontrolled DOM nodes, so without
+    // this they can read blank even though the data is safe in state. Never touch the box
+    // that is currently focused: overwriting its value would move the caret / wipe a word
+    // mid-type.
+    useEffect(() => {
+        if (!containerRef.current) return;
+        containerRef.current.querySelectorAll('.embedded-q-input').forEach(input => {
+            const qNum = input.getAttribute('data-qnum');
+            const v = (answers[qNum] ?? answers[parseInt(qNum)] ?? '').toString();
+            if (document.activeElement !== input && input.value !== v) {
+                input.value = v;
+            }
+        });
+    }, [answers, processedHtml]);
+
     // Blue border on the embedded blank whose question is currently focused
     useEffect(() => {
         if (!containerRef.current) return;
@@ -167,9 +184,18 @@ const InstructionWithPortals = React.memo(function InstructionWithPortals({ cont
         </div>
     );
 }, (prevProps, nextProps) => {
-    // Re-render when content, imageUrl, or contrast colors change — NOT when answers/handleAnswer change.
-    // This prevents dangerouslySetInnerHTML from destroying DOM inputs on every keystroke.
-    return prevProps.content === nextProps.content && prevProps.imageUrl === nextProps.imageUrl && prevProps.textColor === nextProps.textColor && prevProps.bgColor === nextProps.bgColor;
+    // Re-render on content/colour changes AND when answers or the focused question change,
+    // so the reconcile + focus effects run and the boxes always reflect state. processedHtml
+    // is memoised on `content`, so an answers-only re-render reuses the SAME html string —
+    // React skips the dangerouslySetInnerHTML update, leaving the DOM inputs (and the caret)
+    // untouched. Only a `content` change rebuilds the inputs. handleAnswer is read through a
+    // ref, so its identity is deliberately ignored here.
+    return prevProps.content === nextProps.content
+        && prevProps.imageUrl === nextProps.imageUrl
+        && prevProps.textColor === nextProps.textColor
+        && prevProps.bgColor === nextProps.bgColor
+        && prevProps.answers === nextProps.answers
+        && prevProps.focusedQuestion === nextProps.focusedQuestion;
 });
 
 function ListeningExamPageContent() {
@@ -303,17 +329,19 @@ function ListeningExamPageContent() {
         return () => clearInterval(t);
     }, [isAdminPreview, isLoading, params.examId]);
 
-    // ── Save on every answer change (debounced) ───────────────────────────
+    // ── Persist every answer change IMMEDIATELY (no debounce) ──────────────
+    // A 2s debounce here used to lose the last answers typed before a reload / tab crash /
+    // the OS killing a weak machine under load — on remount the stale draft restored and
+    // those answers were gone. An effect fires on the same commit as the keystroke and
+    // localStorage.setItem is synchronous, so the saved draft is never more than the
+    // current keystroke behind.
     useEffect(() => {
         if (isAdminPreview || Object.keys(answers).length === 0) return;
-        const t = setTimeout(() => {
-            try {
-                localStorage.setItem(autoSaveKey, JSON.stringify({
-                    answers, timeLeft, currentPage, savedAt: Date.now()
-                }));
-            } catch (e) { /* ignore */ }
-        }, 2000);
-        return () => clearTimeout(t);
+        try {
+            localStorage.setItem(autoSaveKey, JSON.stringify({
+                answers, timeLeft, currentPage, savedAt: Date.now()
+            }));
+        } catch (e) { /* ignore quota errors */ }
     }, [answers]);
 
     // ── Emergency auto-submit on tab/browser close (5+ answers) ─────────
@@ -659,22 +687,59 @@ function ListeningExamPageContent() {
         if (raw >= 6) return 3.0; if (raw >= 4) return 2.5; return 2.0;
     };
 
-    const calculateScore = () => {
-        let score = 0;
-        allRealQuestions.forEach(q => {
-            const ua = answers[q.displayNumber];
-            if (ua && ua.toString().trim().toLowerCase() === q.correctAnswer?.toString().trim().toLowerCase()) {
-                score += q.marks || 1;
-            }
-        });
-        return score;
+    // Extract the leading option letter (e.g. "B. foo" -> "B", "b" -> "B") for
+    // multi-answer set comparison. Multi-select stores clean letters already.
+    const letterOf = (v) => {
+        if (v === undefined || v === null) return '';
+        const s = v.toString().trim();
+        const m = s.match(/^([A-Za-z])/);
+        return (m ? m[1] : s).toUpperCase();
     };
+
+    // Grade every question. "multiple-choice-multi" (IELTS "Choose TWO/THREE
+    // letters") is graded as an UNORDERED SET across its run of question slots —
+    // a correct selection must score full marks regardless of the click order.
+    // All other types keep the original exact per-slot comparison.
+    const gradeListening = () => {
+        const correctMap = {}; // displayNumber -> boolean
+        let score = 0;
+        const qs = allRealQuestions;
+        let i = 0;
+        while (i < qs.length) {
+            const q = qs[i];
+            if (q.questionType === 'multiple-choice-multi') {
+                const run = [q];
+                let j = i + 1;
+                while (j < qs.length && qs[j].questionType === 'multiple-choice-multi') { run.push(qs[j]); j++; }
+                const remaining = run.map(r => letterOf(r.correctAnswer)).filter(Boolean);
+                const studentLetters = run.map(r => letterOf(answers[r.displayNumber])).filter(Boolean);
+                let matched = 0;
+                studentLetters.forEach(L => {
+                    const idx = remaining.indexOf(L);
+                    if (idx !== -1) { remaining.splice(idx, 1); matched++; }
+                });
+                score += matched;
+                // Mark the first `matched` slots of the run correct (set-based: slot identity is irrelevant).
+                run.forEach((r, k) => { correctMap[r.displayNumber] = k < matched; });
+                i = j;
+            } else {
+                const ua = answers[q.displayNumber];
+                const ok = !!(ua && ua.toString().trim().toLowerCase() === q.correctAnswer?.toString().trim().toLowerCase());
+                if (ok) score += q.marks || 1;
+                correctMap[q.displayNumber] = ok;
+                i++;
+            }
+        }
+        return { score, correctMap };
+    };
+
+    const calculateScore = () => gradeListening().score;
 
     const handleSubmit = async () => {
         submittedRef.current = true; // Prevent emergency submit from firing
         setIsSubmitting(true);
         await new Promise(r => setTimeout(r, 1200));
-        const score = calculateScore();
+        const { score, correctMap } = gradeListening();
         const band = getBandScore(score);
 
         // ═══ ADMIN PREVIEW: Show score popup, don't save to DB ═══
@@ -693,30 +758,44 @@ function ListeningExamPageContent() {
                 const m = ua.toString().match(/^([A-Za-z])\./);
                 if (m) cmp = m[1].toUpperCase();
             }
-            return { questionNumber: q.displayNumber, questionText: q.questionText || "", questionType: q.questionType || "fill-in-blank", studentAnswer: cmp, studentAnswerFull: ua, correctAnswer: q.correctAnswer, isCorrect: false };
+            return { questionNumber: q.displayNumber, questionText: q.questionText || "", questionType: q.questionType || "fill-in-blank", studentAnswer: cmp, studentAnswerFull: ua, correctAnswer: q.correctAnswer, isCorrect: !!correctMap[q.displayNumber] };
         });
 
         const storedSession = localStorage.getItem("examSession");
         let sd = storedSession ? JSON.parse(storedSession) : session;
         const examId = sd?.examId || session?.examId;
+        const currentSetNumber = sd?.currentSetNumber;
 
-        try {
-            const currentSetNumber = sd?.currentSetNumber;
-            const res = await studentsAPI.saveModuleScore(examId, "listening", { score, total: totalMarks, band, answers: detailedAnswers, setNumber: currentSetNumber });
-            if (res.success && sd) {
-                sd.completedModules = res.data?.completedModules || [...(sd.completedModules || []), currentSetNumber ? `listening:${currentSetNumber}` : "listening"];
-                sd.scores = res.data?.scores || { ...(sd.scores || {}), listening: { band, raw: score, correctAnswers: score, totalQuestions: totalMarks } };
-                localStorage.setItem("examSession", JSON.stringify(sd));
+        // Try hard to reach the server — a single timeout "when many students submit at once"
+        // must NOT drop the paper. Retry a few times with a short backoff before giving up.
+        let res = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+                res = await studentsAPI.saveModuleScore(examId, "listening", { score, total: totalMarks, band, answers: detailedAnswers, setNumber: currentSetNumber });
+                if (res?.success) break;
+            } catch (e) {
+                res = null;
             }
-        } catch {
-            if (sd) {
-                const currentSetNumber = sd?.currentSetNumber;
-                sd.completedModules = [...(sd.completedModules || []), currentSetNumber ? `listening:${currentSetNumber}` : "listening"];
-                sd.scores = { ...(sd.scores || {}), listening: { band, raw: score, correctAnswers: score, totalQuestions: totalMarks } };
-                localStorage.setItem("examSession", JSON.stringify(sd));
-            }
+            if (attempt < 3) await new Promise(r => setTimeout(r, 1500 * attempt));
         }
-        // Clear auto-save after successful submit
+
+        if (!res?.success) {
+            // The server never confirmed. Do NOT mark the module complete and do NOT clear the
+            // draft — the answers stay safe in localStorage + the server draft mirror, so the
+            // candidate can simply press Submit again once the connection recovers.
+            submittedRef.current = false;
+            setIsSubmitting(false);
+            setShowSubmitModal(false);
+            alert("Could not save your answers due to a network problem. Your answers are safe — please check your connection and press Submit again.");
+            return;
+        }
+
+        if (sd) {
+            sd.completedModules = res.data?.completedModules || [...(sd.completedModules || []), currentSetNumber ? `listening:${currentSetNumber}` : "listening"];
+            sd.scores = res.data?.scores || { ...(sd.scores || {}), listening: { band, raw: score, correctAnswers: score, totalQuestions: totalMarks } };
+            localStorage.setItem("examSession", JSON.stringify(sd));
+        }
+        // Clear the local draft only now that the server has confirmed it holds the answers.
         try { localStorage.removeItem(autoSaveKey); } catch (e) { /* ignore */ }
         router.push(`/exam/${params.examId}`);
     };

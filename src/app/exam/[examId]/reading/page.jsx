@@ -188,17 +188,19 @@ function ReadingExamPageContent() {
         return () => clearInterval(t);
     }, [isAdminPreview, isLoading, params.examId]);
 
-    // ── Save on every answer change (debounced) ───────────────────────────
+    // ── Persist every answer change IMMEDIATELY (no debounce) ──────────────
+    // A 2s debounce here used to lose the last answers typed before a reload / tab crash /
+    // the OS killing a weak machine under load — on remount the stale draft restored and
+    // those answers were gone. An effect fires on the same commit as the keystroke and
+    // localStorage.setItem is synchronous, so the saved draft is never more than the current
+    // keystroke behind.
     useEffect(() => {
         if (isAdminPreview || Object.keys(answers).length === 0) return;
-        const t = setTimeout(() => {
-            try {
-                localStorage.setItem(autoSaveKey, JSON.stringify({
-                    answers, timeLeft, currentPassage, savedAt: Date.now()
-                }));
-            } catch (e) { /* ignore */ }
-        }, 2000);
-        return () => clearTimeout(t);
+        try {
+            localStorage.setItem(autoSaveKey, JSON.stringify({
+                answers, timeLeft, currentPassage, savedAt: Date.now()
+            }));
+        } catch (e) { /* ignore */ }
     }, [answers]);
     // ── Emergency auto-submit on tab/browser close (5+ answers) ─────────
     const submittedRef = useRef(false);
@@ -602,27 +604,40 @@ function ReadingExamPageContent() {
         const storedSession = localStorage.getItem("examSession");
         let sessionData = storedSession ? JSON.parse(storedSession) : session;
         const examId = sessionData?.examId || session?.examId;
+        const currentSetNumber = sessionData?.currentSetNumber;
 
-        try {
-            const currentSetNumber = sessionData?.currentSetNumber;
-            const response = await studentsAPI.saveModuleScore(examId, "reading", {
-                score, total: totalMarks, band: bandScore, answers: detailedAnswers, setNumber: currentSetNumber
-            });
-            if (response.success && sessionData) {
-                sessionData.completedModules = response.data?.completedModules || [...(sessionData.completedModules || []), currentSetNumber ? `reading:${currentSetNumber}` : "reading"];
-                sessionData.scores = response.data?.scores || { ...(sessionData.scores || {}), reading: { band: bandScore, raw: score, correctAnswers: score, totalQuestions: totalMarks } };
-                localStorage.setItem("examSession", JSON.stringify(sessionData));
+        // Retry a few times — a single timeout "when many students submit at once" must not
+        // drop the paper.
+        let response = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+                response = await studentsAPI.saveModuleScore(examId, "reading", {
+                    score, total: totalMarks, band: bandScore, answers: detailedAnswers, setNumber: currentSetNumber
+                });
+                if (response?.success) break;
+            } catch (error) {
+                console.error("Failed to save reading score (attempt " + attempt + "):", error);
+                response = null;
             }
-        } catch (error) {
-            console.error("Failed to save reading score:", error);
-            if (sessionData) {
-                const currentSetNumber = sessionData?.currentSetNumber;
-                sessionData.completedModules = [...(sessionData.completedModules || []), currentSetNumber ? `reading:${currentSetNumber}` : "reading"];
-                sessionData.scores = { ...(sessionData.scores || {}), reading: { band: bandScore, raw: score, correctAnswers: score, totalQuestions: totalMarks } };
-                localStorage.setItem("examSession", JSON.stringify(sessionData));
-            }
+            if (attempt < 3) await new Promise(r => setTimeout(r, 1500 * attempt));
         }
-        // Clear auto-save after successful submit
+
+        if (!response?.success) {
+            // The server never confirmed — keep the draft, don't mark complete, let them
+            // retry. The answers stay safe in localStorage + the server draft mirror.
+            submittedRef.current = false;
+            setIsSubmitting(false);
+            setShowSubmitModal(false);
+            alert("Could not save your answers due to a network problem. Your answers are safe — please check your connection and press Submit again.");
+            return;
+        }
+
+        if (sessionData) {
+            sessionData.completedModules = response.data?.completedModules || [...(sessionData.completedModules || []), currentSetNumber ? `reading:${currentSetNumber}` : "reading"];
+            sessionData.scores = response.data?.scores || { ...(sessionData.scores || {}), reading: { band: bandScore, raw: score, correctAnswers: score, totalQuestions: totalMarks } };
+            localStorage.setItem("examSession", JSON.stringify(sessionData));
+        }
+        // Clear the local draft only now that the server has confirmed it holds the answers.
         try { localStorage.removeItem(autoSaveKey); } catch (e) { /* ignore */ }
         router.push(`/exam/${params.examId}`);
     };
@@ -883,6 +898,17 @@ function ReadingExamPageContent() {
                                                     ? `Question ${group.startQuestion}`
                                                     : `Questions ${group.startQuestion}-${group.endQuestion}`}
                                             </h3>
+                                        </div>
+                                    )}
+
+                                    {/* ── OPTIONAL GROUP IMAGE (diagram / map / chart) ── */}
+                                    {group.imageUrl && (
+                                        <div style={{ margin: '8px 0 16px 0' }}>
+                                            <img src={group.imageUrl} alt={group.imageCaption || 'Question image'}
+                                                style={{ maxWidth: '100%', height: 'auto', borderRadius: '6px', border: `1px solid ${cs.border || '#d1d5db'}`, display: 'block' }} />
+                                            {group.imageCaption && (
+                                                <p style={{ color: cs.text, fontSize: `${13 * tScale}px`, fontStyle: 'italic', marginTop: '4px', textAlign: 'center' }}>{group.imageCaption}</p>
+                                            )}
                                         </div>
                                     )}
 
