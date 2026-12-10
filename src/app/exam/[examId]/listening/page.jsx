@@ -24,12 +24,19 @@ import NotesSidebar from "@/components/NotesSidebar";
 const QUESTIONS_PER_PAGE = 10;
 
 // ── Component: Renders Instruction with Embedded Question Inputs ──
-// Uses direct DOM manipulation. React.memo prevents re-renders from answer state changes
-// which would destroy the DOM inputs via dangerouslySetInnerHTML.
+// The [N] blanks are plain DOM inputs inside admin-authored HTML. Their markup is owned by
+// an effect below — NOT by React's dangerouslySetInnerHTML. React 19 compares that prop by
+// object identity, so every re-render re-wrote innerHTML and swapped every answer box for a
+// fresh one; the fresh boxes had no listener, so whatever the candidate typed next never
+// reached state and the page came back blank after a Part change.
 const InstructionWithPortals = React.memo(function InstructionWithPortals({ content, answers, handleAnswer, imageUrl, textColor = '#000', bgColor = '#fff', focusedQuestion = null }) {
     const containerRef = useRef(null);
     const handleAnswerRef = useRef(handleAnswer);
-    handleAnswerRef.current = handleAnswer;
+    const answersRef = useRef(answers);
+    React.useLayoutEffect(() => {
+        handleAnswerRef.current = handleAnswer;
+        answersRef.current = answers;
+    });
 
     // Process HTML: replace [N] with actual inline input elements
     const processedHtml = React.useMemo(() => {
@@ -56,34 +63,36 @@ const InstructionWithPortals = React.memo(function InstructionWithPortals({ cont
         return html;
     }, [content]);
 
-    // Attach event listeners + set initial values from state (runs on mount)
-    useEffect(() => {
-        if (!containerRef.current) return;
-        const inputs = containerRef.current.querySelectorAll('.embedded-q-input');
-        if (inputs.length === 0) return;
-
-        const handlers = [];
-        inputs.forEach(input => {
+    // Write the instruction HTML (with its answer boxes) ONLY when the content itself changes,
+    // then fill every box from state. Re-renders for answers / focus never touch these nodes,
+    // so a box is never replaced while the candidate is using it.
+    React.useLayoutEffect(() => {
+        const el = containerRef.current;
+        if (!el) return;
+        el.innerHTML = processedHtml;
+        const a = answersRef.current || {};
+        el.querySelectorAll('.embedded-q-input').forEach(input => {
             const qNum = input.getAttribute('data-qnum');
-
-            // Set initial value from answers state (for when user navigates back).
-            // The number is a placeholder, so it hides automatically once a value is present.
-            const initialValue = answers[qNum] || answers[parseInt(qNum)] || '';
-            if (initialValue) input.value = initialValue;
-
-            const handler = (e) => {
-                handleAnswerRef.current(parseInt(qNum), e.target.value);
-            };
-            input.addEventListener('input', handler);
-            handlers.push({ input, handler });
+            const v = a[qNum] ?? a[parseInt(qNum)];
+            if (v != null && v !== '') input.value = String(v);
         });
+    }, [processedHtml]);
 
-        return () => {
-            handlers.forEach(({ input, handler }) => {
-                input.removeEventListener('input', handler);
-            });
+    // ONE delegated listener on the container (which lives as long as this component). It
+    // catches typing in every box inside it — including boxes created after mount — so an
+    // answer can never be typed into a box that isn't wired to state.
+    useEffect(() => {
+        const el = containerRef.current;
+        if (!el) return;
+        const onInput = (e) => {
+            const t = e.target;
+            if (!t || !t.classList || !t.classList.contains('embedded-q-input')) return;
+            const qNum = parseInt(t.getAttribute('data-qnum'));
+            if (!Number.isNaN(qNum)) handleAnswerRef.current(qNum, t.value);
         };
-    }, [processedHtml]); // Only re-run when HTML changes (not on answer changes)
+        el.addEventListener('input', onInput);
+        return () => el.removeEventListener('input', onInput);
+    }, []);
 
     // Keep every embedded box in sync with the answers state. This is what repaints a
     // candidate's answers after a crash-recovery restore (setAnswers on mount) or when
@@ -127,10 +136,10 @@ const InstructionWithPortals = React.memo(function InstructionWithPortals({ cont
                 and keep it visible while the empty box is focused (until the candidate types). */}
             <style>{`.embedded-q-input::placeholder{color:currentColor;opacity:1;font-weight:bold;}
 .embedded-q-input:focus::placeholder{color:currentColor;opacity:1;}`}</style>
+            {/* Children are written by the layout effect above — React must never own them. */}
             <div
                 ref={containerRef}
                 className="instruction-html-container"
-                dangerouslySetInnerHTML={{ __html: processedHtml }}
                 style={{ overflowX: 'auto' }}
             />
 
@@ -185,10 +194,9 @@ const InstructionWithPortals = React.memo(function InstructionWithPortals({ cont
     );
 }, (prevProps, nextProps) => {
     // Re-render on content/colour changes AND when answers or the focused question change,
-    // so the reconcile + focus effects run and the boxes always reflect state. processedHtml
-    // is memoised on `content`, so an answers-only re-render reuses the SAME html string —
-    // React skips the dangerouslySetInnerHTML update, leaving the DOM inputs (and the caret)
-    // untouched. Only a `content` change rebuilds the inputs. handleAnswer is read through a
+    // so the reconcile + focus effects run and the boxes always reflect state. These
+    // re-renders are safe: the box markup is written by an effect keyed on the html string,
+    // so only a real `content` change rebuilds the inputs. handleAnswer is read through a
     // ref, so its identity is deliberately ignored here.
     return prevProps.content === nextProps.content
         && prevProps.imageUrl === nextProps.imageUrl
